@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { BLOCK_IDS } from "./canvas";
+import { BLOCK_IDS, type Line } from "./canvas";
 import { parseLeanCanvasRtfWithReport } from "./parse";
 import { serializeLeanCanvasRtf } from "./serialize";
 
@@ -12,6 +12,10 @@ const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "__fixtures__/lean-canvas-example.rtf"),
   "utf8",
 );
+
+/** Marker plus text, i.e. how the line reads to a person. */
+const render = (line: Line): string =>
+  line.glyph ? `${line.glyph} ${line.text}` : line.text;
 
 const EXPECTED_PROBLEM_LINES = [
   "1. Managers spend 4–6 hrs/week building rotas in spreadsheets.",
@@ -39,8 +43,11 @@ describe("lean canvas rtf import", () => {
   const { canvas, report } = parseLeanCanvasRtfWithReport(source);
 
   it("keeps list markers verbatim", () => {
-    expect(canvas.blocks.problem.items[0]?.startsWith("1. ")).toBe(true);
-    expect(canvas.blocks.keyMetrics.items[0]?.startsWith("\u2022 ")).toBe(true);
+    expect(canvas.blocks.problem.items[0]).toMatchObject({ list: "number", glyph: "1." });
+    expect(canvas.blocks.keyMetrics.items[0]).toMatchObject({
+      list: "bullet",
+      glyph: "\u2022",
+    });
   });
 
   it("imports every editable Problem-area line from the uploaded document", () => {
@@ -50,7 +57,7 @@ describe("lean canvas rtf import", () => {
     ];
 
     expect(problemLines).toHaveLength(4);
-    expect(problemLines).toEqual(EXPECTED_PROBLEM_LINES);
+    expect(problemLines.map(render)).toEqual(EXPECTED_PROBLEM_LINES);
   });
 
   it("keeps trailing content as separate headed sections", () => {
@@ -82,17 +89,21 @@ describe("lean canvas rtf import", () => {
   it("maps suffixed block headings into canvas blocks instead of sections", () => {
     const { canvas, report } = parseLeanCanvasRtfWithReport(suffixedHeadingSource);
 
-    expect(canvas.blocks.problem.items).toEqual([
+    expect(canvas.blocks.problem.items.map(render)).toEqual([
       "1. Projects are planned around activities, not decisions.",
       "2. Choices are recorded as outcomes, not as choices.",
     ]);
     expect(canvas.blocks.problem.heading).toBe("1. Problem [from source]");
     expect(canvas.blocks.solution.heading).toBe("4. Solution [inferred]");
-    expect(canvas.blocks.solution.items).toEqual(["1. Map decisions before activities."]);
+    expect(canvas.blocks.solution.items.map(render)).toEqual([
+      "1. Map decisions before activities.",
+    ]);
     expect(canvas.blocks.keyMetrics.heading).toBe("8. Key Metrics - draft");
-    expect(canvas.blocks.keyMetrics.items).toEqual(["• Decision latency."]);
-    expect(canvas.sections).toEqual([
-      { heading: "Section 1", lines: ["Provenance: copied from the source paper."] },
+    expect(canvas.blocks.keyMetrics.items.map(render)).toEqual(["• Decision latency."]);
+    expect(canvas.sections).toHaveLength(1);
+    expect(canvas.sections[0]?.heading).toBe("Section 1");
+    expect(canvas.sections[0]?.lines.map(render)).toEqual([
+      "Provenance: copied from the source paper.",
     ]);
     expect(report.mappedHeadings.map((entry) => entry.heading)).toEqual([
       "1. Problem [from source]",
@@ -109,10 +120,9 @@ describe("lean canvas rtf import", () => {
       expect(again.blocks[id].items).toEqual(canvas.blocks[id].items);
       expect(again.blocks[id].sub ?? []).toEqual(canvas.blocks[id].sub ?? []);
     }
-    expect([
-      ...again.blocks.problem.items,
-      ...(again.blocks.problem.sub ?? []),
-    ]).toEqual(EXPECTED_PROBLEM_LINES);
+    expect(
+      [...again.blocks.problem.items, ...(again.blocks.problem.sub ?? [])].map(render),
+    ).toEqual(EXPECTED_PROBLEM_LINES);
     expect(again.sections).toEqual(canvas.sections);
   });
 

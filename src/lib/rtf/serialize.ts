@@ -1,4 +1,10 @@
-import { BLOCK_SPECS, type BlockId, type LeanCanvas, detectMarker } from "./canvas";
+import {
+  BLOCK_SPECS,
+  type BlockId,
+  type LeanCanvas,
+  type Line,
+  lineGutter,
+} from "./canvas";
 
 function esc(value: string): string {
   let out = "";
@@ -98,34 +104,37 @@ function heading(text: string, inTable: boolean, key: StyleKey = "blockHeading")
 }
 
 /**
- * Write one stored line back out. The line is emitted verbatim; when it starts
- * with a bullet or number marker we keep that exact marker, apply the list
- * style and give the paragraph a hanging indent so it reads as a list.
+ * Write one stored line back out. List kind now comes from the line's structure
+ * rather than being re-sniffed from its text, so the marker is reproduced from
+ * `glyph` when the source had one and generated when the source used real list
+ * formatting. Ordered lists renumber over their own run of numbered lines.
  */
-function line(text: string, inTable: boolean): string {
-  const marker = detectMarker(text);
-  if (marker.kind === "plain") {
-    return `${pard("body", inTable)} ${esc(text)}\\par `;
+function line(lines: Line[], index: number, inTable: boolean): string {
+  const entry = lines[index];
+  if (!entry) return "";
+  if (entry.list === "none") {
+    return `${pard("body", inTable)} ${esc(entry.text)}\\par `;
   }
-  const glyph = marker.kind === "bullet" ? marker.glyph : marker.label;
-  const listOverride = marker.kind === "bullet" ? "\\ls1" : "\\ls2";
-  return `${pard("list", inTable)}${listOverride}\\ilvl0 {\\listtext ${esc(glyph)}\\tab}${esc(marker.body)}\\par `;
+  const glyph = lineGutter(lines, index) ?? "\u2022";
+  const listOverride = entry.list === "bullet" ? "\\ls1" : "\\ls2";
+  return `${pard("list", inTable)}${listOverride}\\ilvl0 {\\listtext ${esc(glyph)}\\tab}${esc(entry.text)}\\par `;
 }
 
+function renderLines(lines: Line[], inTable: boolean): string {
+  return lines.map((_, i) => line(lines, i, inTable)).join("");
+}
 
 function cellContent(canvas: LeanCanvas, id: BlockId | null): string {
   if (!id) return `${pard("body", true)} \\cell `;
   const spec = BLOCK_SPECS[id];
   const block = canvas.blocks[id];
   let out = heading(block.heading || `${spec.number}. ${spec.label}`, true);
-  const items = block.items.filter((item) => item.trim());
-  out += items.length
-    ? items.map((item) => line(item, true)).join("")
-    : `${pard("body", true)} \\par `;
-  const sub = (block.sub ?? []).filter((item) => item.trim());
+  const items = block.items.filter((item) => item.text.trim());
+  out += items.length ? renderLines(items, true) : `${pard("body", true)} \\par `;
+  const sub = (block.sub ?? []).filter((item) => item.text.trim());
   if (spec.subLabel && sub.length) {
     out += heading(block.subHeading || spec.subLabel, true);
-    out += sub.map((item) => line(item, true)).join("");
+    out += renderLines(sub, true);
   }
   return `${out}\\cell `;
 }
@@ -179,10 +188,10 @@ export function serializeLeanCanvasRtf(canvas: LeanCanvas): string {
   doc += `${pard("body", false)} \\par `;
 
   for (const section of canvas.sections) {
-    const lines = section.lines.filter((item) => item.trim());
+    const lines = section.lines.filter((item) => item.text.trim());
     if (!section.heading.trim() && !lines.length) continue;
     if (section.heading.trim()) doc += heading(section.heading, false, "sectionHeading");
-    doc += lines.map((item) => line(item, false)).join("");
+    doc += renderLines(lines, false);
   }
 
   doc += "}";

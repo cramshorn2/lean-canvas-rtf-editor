@@ -44,6 +44,9 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-change-insert: var(--change-insert);
+  --color-change-delete: var(--change-delete);
+  --color-change-modify: var(--change-modify);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
@@ -85,6 +88,10 @@
   --border: oklch(0.845 0.018 78);
   --input: oklch(0.845 0.018 78);
   --ring: oklch(0.48 0.16 32.5);
+  /* Change-tracking marks, mirroring Word's revision colours. */
+  --change-insert: oklch(0.46 0.14 240);
+  --change-delete: oklch(0.5 0.17 20);
+  --change-modify: oklch(0.66 0.13 75);
   --chart-1: oklch(0.48 0.16 32.5);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -108,6 +115,9 @@
   --popover: oklch(0.208 0.042 265.755);
   --popover-foreground: oklch(0.984 0.003 247.858);
   --primary: oklch(0.929 0.013 255.508);
+  --change-insert: oklch(0.76 0.12 240);
+  --change-delete: oklch(0.72 0.16 22);
+  --change-modify: oklch(0.8 0.13 80);
   --primary-foreground: oklch(0.208 0.042 265.755);
   --secondary: oklch(0.279 0.041 260.031);
   --secondary-foreground: oklch(0.984 0.003 247.858);

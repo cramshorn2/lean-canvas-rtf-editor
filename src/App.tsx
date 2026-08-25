@@ -1,7 +1,7 @@
-import { Download, FileUp, Plus, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Download, FileUp, History, Plus, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AutoTextarea, BlockCard, LineEditor } from "@/components/canvas/BlockCard";
+import { AutoTextarea, type Baseline, BlockCard, LineEditor } from "@/components/canvas/BlockCard";
 import {
   BLOCK_SPECS,
   emptyCanvas,
@@ -9,11 +9,46 @@ import {
   type BlockId,
   type CanvasSection,
   type LeanCanvas,
+  type Line,
 } from "@/lib/rtf/canvas";
 import { isRtf, parseLeanCanvasRtfWithReport, type ImportReport } from "@/lib/rtf/parse";
 import { canvasFileName, serializeLeanCanvasRtf } from "@/lib/rtf/serialize";
+import { parseDocx } from "@/lib/docx/read";
+import type { NumberingTable } from "@/lib/docx/numbering";
+import type { DocxPackage } from "@/lib/docx/package";
+import { allLines, serializeDocx, summarizeChanges } from "@/lib/docx/write";
 
 const STORAGE_KEY = "lean-canvas-editor:draft";
+
+/**
+ * The .docx package and numbering table the canvas was imported from. Held
+ * outside React state (they are large binary structures, not UI state) and
+ * deliberately not persisted: after a reload the canvas is restored but the
+ * source package is gone, so a .docx export needs the file again.
+ */
+type DocxSource = {
+  pkg: DocxPackage;
+  numbering: NumberingTable;
+  /** The canvas exactly as imported — the change-tracking baseline. */
+  baseline: LeanCanvas;
+  existingRevisions: { author: string; kind: "insert" | "delete"; text: string }[];
+  comments: { id: string; author: string; text: string }[];
+};
+
+function docxFileName(canvas: LeanCanvas): string {
+  return canvasFileName(canvas).replace(/\.rtf$/i, "") + ".docx";
+}
+
+function saveBlob(data: string | Uint8Array<ArrayBuffer>, type: string, name: string): void {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 export default function LeanCanvasEditorPage() {
   const [canvas, setCanvas] = useState<LeanCanvas | null>(null);
@@ -22,7 +57,25 @@ export default function LeanCanvasEditorPage() {
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [restored, setRestored] = useState(false);
+  const [docxSource, setDocxSource] = useState<DocxSource | null>(null);
+  const [trackChanges, setTrackChanges] = useState(true);
+  const [author, setAuthor] = useState("Lean Canvas Editor");
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // Original text of every imported line, used to mark up edits on screen.
+  const baseline = useMemo<Baseline>(() => {
+    const map: Baseline = new Map();
+    if (!docxSource) return map;
+    for (const line of allLines(docxSource.baseline)) {
+      if (line.src !== undefined) map.set(line.src, line.text);
+    }
+    return map;
+  }, [docxSource]);
+
+  const changes = useMemo(
+    () => (docxSource && canvas ? summarizeChanges(docxSource.baseline, canvas) : null),
+    [docxSource, canvas],
+  );
 
   // Restore an in-progress canvas after a refresh.
   useEffect(() => {
@@ -62,10 +115,38 @@ export default function LeanCanvasEditorPage() {
 
   const loadFile = useCallback(async (file: File) => {
     setError(null);
-    const text = await file.text();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    // Every .docx is a zip, which always starts with the "PK" signature.
+    const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
+
+    if (isZip) {
+      try {
+        const result = parseDocx(bytes);
+        setCanvas(result.canvas);
+        setReport(result.report);
+        setDocxSource({
+          pkg: result.pkg,
+          numbering: result.numbering,
+          baseline: structuredClone(result.canvas),
+          existingRevisions: result.existingRevisions,
+          comments: result.comments,
+        });
+        setFileName(file.name);
+        setRestored(false);
+      } catch (cause) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "That Word document couldn't be read. You can start from a blank canvas instead.",
+        );
+      }
+      return;
+    }
+
+    const text = new TextDecoder().decode(bytes);
     if (!isRtf(text)) {
       setError(
-        `"${file.name}" doesn't look like an RTF document. Pick a .rtf file, or start from a blank canvas.`,
+        `"${file.name}" doesn't look like an RTF or Word document. Pick a .rtf or .docx file, or start from a blank canvas.`,
       );
       return;
     }
@@ -73,6 +154,7 @@ export default function LeanCanvasEditorPage() {
       const result = parseLeanCanvasRtfWithReport(text);
       setCanvas(result.canvas);
       setReport(result.report);
+      setDocxSource(null);
       setFileName(file.name);
       setRestored(false);
     } catch {
@@ -82,7 +164,7 @@ export default function LeanCanvasEditorPage() {
 
   const updateBlock = (
     id: BlockId,
-    patch: Partial<{ heading: string; items: string[]; subHeading: string; sub: string[] }>,
+    patch: Partial<{ heading: string; items: Line[]; subHeading: string; sub: Line[] }>,
   ) => {
     setCanvas((prev) =>
       prev
@@ -122,16 +204,33 @@ export default function LeanCanvasEditorPage() {
 
   const download = () => {
     if (!canvas) return;
-    const rtf = serializeLeanCanvasRtf(canvas);
-    const blob = new Blob([rtf], { type: "application/rtf" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = canvasFileName(canvas);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    // RTF exports stay clean — revisions are a .docx feature.
+    saveBlob(serializeLeanCanvasRtf(canvas), "application/rtf", canvasFileName(canvas));
+  };
+
+  const downloadDocx = () => {
+    if (!canvas || !docxSource) return;
+    try {
+      const data = serializeDocx({
+        pkg: docxSource.pkg,
+        numbering: docxSource.numbering,
+        baseline: docxSource.baseline,
+        canvas,
+        options: {
+          author: author.trim() || "Lean Canvas Editor",
+          date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+          track: trackChanges,
+        },
+      });
+      saveBlob(
+        // Copy into a plain ArrayBuffer-backed view for Blob.
+        new Uint8Array(data),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        docxFileName(canvas),
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The Word export failed.");
+    }
   };
 
   const reset = () => {
@@ -139,6 +238,7 @@ export default function LeanCanvasEditorPage() {
     window.localStorage.removeItem(STORAGE_KEY);
     setCanvas(null);
     setFileName(null);
+    setDocxSource(null);
     setReport(null);
     setError(null);
     setRestored(false);
@@ -154,9 +254,9 @@ export default function LeanCanvasEditorPage() {
           Edit your Lean Canvas, keep the file format.
         </h1>
         <p className="mt-4 max-w-xl text-base leading-relaxed text-muted-foreground">
-          Drop in an RTF canvas, rewrite any of the nine blocks, and download a clean RTF you can
-          open in Word or Pages. Your text is imported exactly as written — nothing is reworded,
-          renumbered or dropped.
+          Drop in an RTF or Word canvas, rewrite any of the nine blocks, and download it again —
+          Word files come back with your edits as real tracked changes. Your text is imported
+          exactly as written: nothing is reworded, renumbered or dropped.
         </p>
 
         <div
@@ -177,7 +277,7 @@ export default function LeanCanvasEditorPage() {
         >
           <FileUp className="mx-auto h-6 w-6 text-primary" aria-hidden />
           <p className="mt-3 text-sm font-medium text-foreground">
-            Drag an .rtf canvas here, or choose a file
+            Drag an .rtf or .docx canvas here, or choose a file
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
             Headings such as “1. Problem” or “Key Metrics” are matched automatically; anything else
@@ -186,7 +286,7 @@ export default function LeanCanvasEditorPage() {
           <input
             ref={inputRef}
             type="file"
-            accept=".rtf,application/rtf,text/rtf"
+            accept=".rtf,.docx,application/rtf,text/rtf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0];
@@ -199,7 +299,7 @@ export default function LeanCanvasEditorPage() {
               onClick={() => inputRef.current?.click()}
               className="inline-flex items-center gap-2 bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
             >
-              <FileUp className="h-4 w-4" aria-hidden /> Choose RTF file
+              <FileUp className="h-4 w-4" aria-hidden /> Choose file
             </button>
             <button
               type="button"
@@ -246,6 +346,16 @@ export default function LeanCanvasEditorPage() {
           >
             <Download className="h-4 w-4" aria-hidden /> Download RTF
           </button>
+          {docxSource ? (
+            <button
+              type="button"
+              onClick={downloadDocx}
+              className="inline-flex items-center gap-2 bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
+            >
+              <Download className="h-4 w-4" aria-hidden />
+              {trackChanges ? "Download DOCX (tracked)" : "Download DOCX"}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => inputRef.current?.click()}
@@ -263,7 +373,7 @@ export default function LeanCanvasEditorPage() {
           <input
             ref={inputRef}
             type="file"
-            accept=".rtf,application/rtf,text/rtf"
+            accept=".rtf,.docx,application/rtf,text/rtf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0];
@@ -272,6 +382,25 @@ export default function LeanCanvasEditorPage() {
           />
         </div>
       </header>
+
+      {docxSource ? (
+        <ChangeBar
+          changes={changes}
+          trackChanges={trackChanges}
+          onTrackChangesChange={setTrackChanges}
+          author={author}
+          onAuthorChange={setAuthor}
+          existingRevisions={docxSource.existingRevisions}
+          comments={docxSource.comments}
+        />
+      ) : null}
+
+      {fileName?.toLowerCase().endsWith(".docx") && !docxSource ? (
+        <p className="mt-6 border-l-2 border-primary bg-accent/50 p-3 text-xs text-muted-foreground">
+          This draft was restored after a reload, so the original Word file is no longer in the
+          browser. Upload it again to export a .docx with tracked changes — or download RTF.
+        </p>
+      ) : null}
 
       {report ? <ImportSummary report={report} onDismiss={() => setReport(null)} /> : null}
 
@@ -316,20 +445,22 @@ export default function LeanCanvasEditorPage() {
       </p>
 
       <div className="mt-3 grid gap-3 lg:grid-cols-10">
-        <Block id="problem" canvas={canvas} onChange={updateBlock} className="lg:col-span-2 lg:row-span-2" />
-        <Block id="solution" canvas={canvas} onChange={updateBlock} className="lg:col-span-2" />
-        <Block id="uvp" canvas={canvas} onChange={updateBlock} className="lg:col-span-2 lg:row-span-2" />
-        <Block id="unfairAdvantage" canvas={canvas} onChange={updateBlock} className="lg:col-span-2" />
+        <Block id="problem" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2 lg:row-span-2" />
+        <Block id="solution" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
+        <Block id="uvp" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2 lg:row-span-2" />
+        <Block id="unfairAdvantage" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
         <Block
           id="customerSegments"
           canvas={canvas}
           onChange={updateBlock}
+          baseline={baseline}
+          showChanges={!!docxSource}
           className="lg:col-span-2 lg:row-span-2"
         />
-        <Block id="keyMetrics" canvas={canvas} onChange={updateBlock} className="lg:col-span-2" />
-        <Block id="channels" canvas={canvas} onChange={updateBlock} className="lg:col-span-2" />
-        <Block id="costStructure" canvas={canvas} onChange={updateBlock} className="lg:col-span-5" />
-        <Block id="revenueStreams" canvas={canvas} onChange={updateBlock} className="lg:col-span-5" />
+        <Block id="keyMetrics" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
+        <Block id="channels" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
+        <Block id="costStructure" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-5" />
+        <Block id="revenueStreams" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-5" />
       </div>
 
       <section className="mt-8">
@@ -384,6 +515,8 @@ export default function LeanCanvasEditorPage() {
                   lines={section.lines}
                   placeholder="One line per paragraph…"
                   onChange={(lines) => updateSection(index, { lines })}
+                  baseline={baseline}
+                  showChanges={!!docxSource}
                 />
               </article>
             ))}
@@ -395,6 +528,95 @@ export default function LeanCanvasEditorPage() {
         Lean Canvas by Ash Maurya. Your file never leaves this browser.
       </footer>
     </main>
+  );
+}
+
+/**
+ * Change-tracking controls, shown only for a .docx source: a live count of the
+ * edits made since import, the author name recorded on each revision, and a
+ * switch for exporting tracked or already-applied changes. Revisions and
+ * comments that were already in the uploaded file are listed as context.
+ */
+function ChangeBar({
+  changes,
+  trackChanges,
+  onTrackChangesChange,
+  author,
+  onAuthorChange,
+  existingRevisions,
+  comments,
+}: {
+  changes: { added: number; removed: number; modified: number } | null;
+  trackChanges: boolean;
+  onTrackChangesChange: (value: boolean) => void;
+  author: string;
+  onAuthorChange: (value: string) => void;
+  existingRevisions: { author: string; kind: "insert" | "delete"; text: string }[];
+  comments: { id: string; author: string; text: string }[];
+}) {
+  const total = changes ? changes.added + changes.removed + changes.modified : 0;
+  return (
+    <section className="mt-6 border border-border bg-card p-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <History className="h-4 w-4 text-primary" aria-hidden />
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+              Tracking changes against the uploaded Word file
+            </h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {total === 0
+                ? "No edits yet — your export will match the original."
+                : [
+                    changes?.added ? `${changes.added} added` : null,
+                    changes?.modified ? `${changes.modified} changed` : null,
+                    changes?.removed ? `${changes.removed} deleted` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-2 text-xs text-muted-foreground">
+            Author
+            <input
+              value={author}
+              onChange={(event) => onAuthorChange(event.target.value)}
+              className="w-40 border-b border-border bg-transparent pb-1 text-sm text-foreground outline-none focus:border-primary"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-xs text-foreground">
+            <input
+              type="checkbox"
+              checked={trackChanges}
+              onChange={(event) => onTrackChangesChange(event.target.checked)}
+              className="h-4 w-4 accent-primary"
+            />
+            Export as Word tracked changes
+          </label>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-4 text-xs text-muted-foreground">
+        <span className="text-change-insert underline decoration-1 underline-offset-2">
+          Insertions
+        </span>
+        <span className="text-change-delete line-through">Deletions</span>
+        {existingRevisions.length ? (
+          <span>
+            {existingRevisions.length} revision{existingRevisions.length === 1 ? "" : "s"} already in
+            the file (by {[...new Set(existingRevisions.map((r) => r.author))].join(", ")}) are kept
+          </span>
+        ) : null}
+        {comments.length ? (
+          <span>
+            {comments.length} comment{comments.length === 1 ? "" : "s"} kept:{" "}
+            {comments.map((comment) => `${comment.author}: ${comment.text}`).join(" | ")}
+          </span>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
@@ -474,20 +696,26 @@ function Block({
   canvas,
   onChange,
   className,
+  baseline,
+  showChanges,
 }: {
   id: BlockId;
   canvas: LeanCanvas;
   onChange: (
     id: BlockId,
-    patch: Partial<{ heading: string; items: string[]; subHeading: string; sub: string[] }>,
+    patch: Partial<{ heading: string; items: Line[]; subHeading: string; sub: Line[] }>,
   ) => void;
   className?: string | undefined;
+  baseline?: Baseline | undefined;
+  showChanges?: boolean | undefined;
 }) {
   const spec = BLOCK_SPECS[id];
   const block = canvas.blocks[id];
   return (
     <BlockCard
       className={className}
+      baseline={baseline}
+      showChanges={showChanges}
       heading={block.heading}
       onHeadingChange={(heading) => onChange(id, { heading })}
       items={block.items}

@@ -1,9 +1,15 @@
 import type { CSSProperties, KeyboardEvent } from "react";
 import { useEffect, useRef, useState } from "react";
 
-import { detectMarker } from "@/lib/rtf/canvas";
+import { type Line, lineGutter } from "@/lib/rtf/canvas";
 import { cn } from "@/lib/utils";
 
+/**
+ * Original text of every imported line, keyed by its source paragraph. Used to
+ * show what changed on screen; empty when the canvas was not imported from a
+ * .docx (there is no baseline to compare against).
+ */
+export type Baseline = Map<number, string>;
 
 export function AutoTextarea({
   value,
@@ -67,28 +73,25 @@ export function AutoTextarea({
   );
 }
 
-/** "1." -> "." , "2)" -> ")" */
-function numberSuffix(label: string): string {
-  return label.replace(/^\d+/, "") || ".";
-}
+type LineStatus = "unchanged" | "added" | "modified" | "removed";
 
-/** Re-number every numbered line in order, keeping its punctuation style. */
-function renumber(lines: string[]): string[] {
-  let n = 0;
-  return lines.map((line) => {
-    const marker = detectMarker(line);
-    if (marker.kind !== "number") return line;
-    n += 1;
-    return `${n}${numberSuffix(marker.label)} ${marker.body}`;
-  });
+function statusOf(line: Line, baseline: Baseline | undefined): LineStatus {
+  if (line.src === undefined) return line.text.trim() ? "added" : "unchanged";
+  const before = baseline?.get(line.src);
+  if (before === undefined) return "unchanged";
+  if (!line.text.trim()) return "removed";
+  return line.text === before ? "unchanged" : "modified";
 }
 
 /**
- * Renders stored (verbatim) lines. When any line carries a bullet or number
- * marker, the lines are shown as a real list — marker in a hanging gutter,
- * body text editable — mirroring how they are written back to RTF. Pressing
- * Enter starts a new list item with the matching marker. Otherwise a single
- * paragraph textarea is used.
+ * Renders structured lines. Lines that carry list formatting are shown as a real
+ * list — marker in a hanging gutter, body text editable — matching how they are
+ * written back out. Enter starts a sibling item of the same kind; Backspace at
+ * the start of an item merges it into the one above.
+ *
+ * When a baseline is supplied, edits are marked up on screen the same way Word
+ * will show them: insertions underlined, deletions struck through, and the
+ * original wording kept visible next to a changed line.
  */
 export function LineEditor({
   lines,
@@ -97,99 +100,101 @@ export function LineEditor({
   ariaLabel,
   minRows = 3,
   className,
+  baseline,
+  showChanges = false,
 }: {
-  lines: string[];
-  onChange: (lines: string[]) => void;
+  lines: Line[];
+  onChange: (lines: Line[]) => void;
   placeholder?: string | undefined;
   ariaLabel: string;
   minRows?: number | undefined;
   className?: string | undefined;
+  baseline?: Baseline | undefined;
+  showChanges?: boolean | undefined;
 }) {
-  const markers = lines.map((line) => detectMarker(line));
-  const isList = markers.some((marker) => marker.kind !== "plain");
+  const isList = lines.some((line) => line.list !== "none");
   const refs = useRef(new Map<number, HTMLTextAreaElement>());
-  const [focusTarget, setFocusTarget] = useState<{ index: number; cursor: number | "end" } | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ index: number; cursor: number | "end" } | null>(
+    null,
+  );
 
   useEffect(() => {
     if (focusTarget === null) return;
     const el = refs.current.get(focusTarget.index);
     if (el) {
       el.focus();
-      const cursor = focusTarget.cursor === "end"
-        ? el.value.length
-        : Math.min(focusTarget.cursor, el.value.length);
+      const cursor =
+        focusTarget.cursor === "end"
+          ? el.value.length
+          : Math.min(focusTarget.cursor, el.value.length);
       el.setSelectionRange(cursor, cursor);
     }
     setFocusTarget(null);
   }, [focusTarget, lines]);
 
-  if (!isList) {
-    return (
-      <AutoTextarea
-        ariaLabel={ariaLabel}
-        minRows={minRows}
-        className={className}
-        value={lines.join("\n")}
-        placeholder={placeholder}
-        onChange={(value) => onChange(value.split("\n"))}
-      />
-    );
-  }
-
-  const markerOf = (index: number): string => {
-    const marker = markers[index];
-    if (marker?.kind === "bullet") return marker.glyph;
-    if (marker?.kind === "number") return marker.label;
-    return "";
-  };
-
-  const setLine = (index: number, body: string) => {
+  const setText = (index: number, text: string) => {
     const next = [...lines];
-    const glyph = markerOf(index);
-    next[index] = glyph ? `${glyph} ${body}` : body;
+    const line = next[index];
+    if (!line) return;
+    next[index] = { ...line, text };
     onChange(next);
   };
 
-  const bodyOf = (index: number): string => {
-    const marker = markers[index];
-    if (marker?.kind === "bullet" || marker?.kind === "number") return marker.body;
-    return lines[index] ?? "";
-  };
-
-  const composeLine = (index: number, body: string): string => {
-    const glyph = markerOf(index);
-    return glyph ? `${glyph} ${body}` : body;
-  };
-
+  /**
+   * Removing a line that came from the source keeps it in place with empty text
+   * so the deletion can still be shown on screen and exported as a Word
+   * revision. Lines the user added are simply dropped.
+   */
   const removeLine = (index: number) => {
-    if (lines.length <= 1) return;
+    const line = lines[index];
+    if (!line) return;
+    if (line.src !== undefined && baseline?.has(line.src)) {
+      setText(index, "");
+      setFocusTarget({ index: Math.max(0, index - 1), cursor: "end" });
+      return;
+    }
+    if (lines.length <= 1) {
+      setText(index, "");
+      return;
+    }
     const next = [...lines];
     next.splice(index, 1);
-    onChange(renumber(next));
+    onChange(next);
     setFocusTarget({ index: Math.max(0, index - 1), cursor: "end" });
   };
 
   const mergeWithPrevious = (index: number) => {
-    if (index <= 0) return;
-    const previousBody = bodyOf(index - 1);
-    const currentBody = bodyOf(index);
+    const previous = lines[index - 1];
+    const current = lines[index];
+    if (!previous || !current) return;
     const next = [...lines];
-    next.splice(index - 1, 2, composeLine(index - 1, `${previousBody}${currentBody}`));
-    onChange(renumber(next));
-    setFocusTarget({ index: index - 1, cursor: previousBody.length });
+    next[index - 1] = { ...previous, text: `${previous.text}${current.text}` };
+    // The merged-away line keeps its provenance as an emptied source line.
+    if (current.src !== undefined && baseline?.has(current.src)) {
+      next[index] = { ...current, text: "" };
+    } else {
+      next.splice(index, 1);
+    }
+    onChange(next);
+    setFocusTarget({ index: index - 1, cursor: previous.text.length });
   };
 
   const mergeWithNext = (index: number) => {
-    if (index >= lines.length - 1) return;
-    const currentBody = bodyOf(index);
-    const nextBody = bodyOf(index + 1);
+    const current = lines[index];
+    const following = lines[index + 1];
+    if (!current || !following) return;
     const next = [...lines];
-    next.splice(index, 2, composeLine(index, `${currentBody}${nextBody}`));
-    onChange(renumber(next));
-    setFocusTarget({ index, cursor: currentBody.length });
+    next[index] = { ...current, text: `${current.text}${following.text}` };
+    if (following.src !== undefined && baseline?.has(following.src)) {
+      next[index + 1] = { ...following, text: "" };
+    } else {
+      next.splice(index + 1, 1);
+    }
+    onChange(next);
+    setFocusTarget({ index, cursor: current.text.length });
   };
 
-  /** Enter splits the current item and creates a sibling with the same marker. */
+  /** Enter splits the current item and creates a sibling of the same list kind. */
   const handleEnter = (index: number, event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== "Enter" || event.shiftKey) return;
     event.preventDefault();
@@ -197,29 +202,32 @@ export function LineEditor({
     const caret = el.selectionStart ?? el.value.length;
     const before = el.value.slice(0, caret);
     const after = el.value.slice(caret);
+    const current = lines[index];
+    if (!current) return;
 
-    const marker = markers[index];
-    // Inherit the marker of this line, or the nearest marked line above it.
-    let inherited = markerOf(index);
-    if (!inherited) {
+    // Inherit list formatting from this line, or the nearest formatted line above.
+    let inherited: Line["list"] = current.list;
+    let glyph = current.glyph;
+    if (inherited === "none") {
       for (let i = index - 1; i >= 0; i -= 1) {
-        const above = markers[i];
-        if (above?.kind === "bullet") {
-          inherited = above.glyph;
-          break;
-        }
-        if (above?.kind === "number") {
-          inherited = above.label;
+        const above = lines[i];
+        if (above && above.list !== "none") {
+          inherited = above.list;
+          glyph = above.glyph;
           break;
         }
       }
     }
 
-    const current = marker && marker.kind !== "plain" ? `${markerOf(index)} ${before}` : before;
-    const created = inherited ? `${inherited} ${after}` : after;
     const next = [...lines];
-    next.splice(index, 1, current, created);
-    onChange(renumber(next));
+    next.splice(
+      index,
+      1,
+      { ...current, text: before },
+      // A new line has no `src`: it will be exported as a tracked insertion.
+      { text: after, list: inherited, glyph: inherited === "bullet" ? glyph : undefined },
+    );
+    onChange(next);
     setFocusTarget({ index: index + 1, cursor: 0 });
   };
 
@@ -235,7 +243,7 @@ export function LineEditor({
     if (event.key === "Backspace" && start === 0) {
       event.preventDefault();
       if (el.value.length === 0) removeLine(index);
-      else mergeWithPrevious(index);
+      else if (index > 0) mergeWithPrevious(index);
       return;
     }
 
@@ -246,14 +254,48 @@ export function LineEditor({
     }
   };
 
+  if (!isList) {
+    // No list formatting anywhere: one textarea over the whole block reads best.
+    const asText = lines.map((line) => line.text).join("\n");
+    return (
+      <div className={className}>
+        <AutoTextarea
+          ariaLabel={ariaLabel}
+          minRows={minRows}
+          value={asText}
+          placeholder={placeholder}
+          onChange={(value) => {
+            const parts = value.split("\n");
+            onChange(
+              parts.map((text, index) => {
+                const existing = lines[index];
+                return existing ? { ...existing, text } : { text, list: "none" as const };
+              }),
+            );
+          }}
+        />
+        {showChanges ? <ChangeNotes lines={lines} baseline={baseline} /> : null}
+      </div>
+    );
+  }
+
   return (
     <ul className={cn("flex flex-col gap-1", className)}>
       {lines.map((line, index) => {
-        const marker = markers[index];
-        const glyph = markerOf(index);
-        const body = marker && marker.kind !== "plain" ? marker.body : line;
+        const glyph = lineGutter(lines, index);
+        const status = showChanges ? statusOf(line, baseline) : "unchanged";
+        const before = line.src !== undefined ? baseline?.get(line.src) : undefined;
         return (
-          <li key={index} className="flex items-start gap-2">
+          <li
+            key={index}
+            className={cn(
+              "flex items-start gap-2",
+              status !== "unchanged" && "-ml-2 border-l-2 pl-2",
+              status === "added" && "border-l-change-insert",
+              status === "modified" && "border-l-change-modify",
+              status === "removed" && "border-l-change-delete",
+            )}
+          >
             {glyph ? (
               <span
                 aria-hidden
@@ -262,18 +304,38 @@ export function LineEditor({
                 {glyph}
               </span>
             ) : null}
-            <AutoTextarea
-              ariaLabel={`${ariaLabel} line ${index + 1}`}
-              minRows={1}
-              value={body}
-              textareaRef={(el) => {
-                if (el) refs.current.set(index, el);
-                else refs.current.delete(index);
-              }}
-              onKeyDown={(event) => handleKeyDown(index, event)}
-              onChange={(value) => setLine(index, value.replace(/\n/g, " "))}
-              className="flex-1"
-            />
+            <div className="flex-1">
+              {status === "removed" && before ? (
+                <p
+                  className="text-sm leading-relaxed text-change-delete line-through"
+                  title="Deleted — will be exported as a tracked deletion"
+                >
+                  {before}
+                </p>
+              ) : null}
+              <AutoTextarea
+                ariaLabel={`${ariaLabel} line ${index + 1}`}
+                minRows={1}
+                value={line.text}
+                textareaRef={(el) => {
+                  if (el) refs.current.set(index, el);
+                  else refs.current.delete(index);
+                }}
+                onKeyDown={(event) => handleKeyDown(index, event)}
+                onChange={(value) => setText(index, value.replace(/\n/g, " "))}
+                className={cn(
+                  status === "added" &&
+                    "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
+                  status === "modified" &&
+                    "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
+                )}
+              />
+              {status === "modified" && before ? (
+                <p className="text-xs leading-relaxed text-change-delete line-through">
+                  {before}
+                </p>
+              ) : null}
+            </div>
           </li>
         );
       })}
@@ -281,6 +343,28 @@ export function LineEditor({
   );
 }
 
+/** Change markup for plain (non-list) blocks, shown beneath the textarea. */
+function ChangeNotes({ lines, baseline }: { lines: Line[]; baseline: Baseline | undefined }) {
+  const changed = lines.filter((line) => statusOf(line, baseline) !== "unchanged");
+  if (!changed.length) return null;
+  return (
+    <ul className="mt-1 space-y-0.5">
+      {changed.map((line, index) => {
+        const status = statusOf(line, baseline);
+        const before = line.src !== undefined ? baseline?.get(line.src) : undefined;
+        return (
+          <li key={index} className="text-xs leading-relaxed">
+            {status === "added" ? (
+              <span className="text-change-insert">Added: {line.text}</span>
+            ) : (
+              <span className="text-change-delete line-through">{before}</span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export function BlockCard({
   heading,
@@ -294,18 +378,22 @@ export function BlockCard({
   onSubItemsChange,
   subPlaceholder,
   className,
+  baseline,
+  showChanges,
 }: {
   heading: string;
   onHeadingChange: (heading: string) => void;
-  items: string[];
-  onItemsChange: (items: string[]) => void;
+  items: Line[];
+  onItemsChange: (items: Line[]) => void;
   placeholder?: string | undefined;
   subHeading?: string | undefined;
   onSubHeadingChange?: ((heading: string) => void) | undefined;
-  subItems?: string[] | undefined;
-  onSubItemsChange?: ((items: string[]) => void) | undefined;
+  subItems?: Line[] | undefined;
+  onSubItemsChange?: ((items: Line[]) => void) | undefined;
   subPlaceholder?: string | undefined;
   className?: string | undefined;
+  baseline?: Baseline | undefined;
+  showChanges?: boolean | undefined;
 }) {
   return (
     <section
@@ -330,6 +418,8 @@ export function BlockCard({
         lines={items}
         placeholder={placeholder}
         onChange={onItemsChange}
+        baseline={baseline}
+        showChanges={showChanges}
       />
 
       {subHeading !== undefined && onSubItemsChange ? (
@@ -347,8 +437,9 @@ export function BlockCard({
             lines={subItems ?? []}
             placeholder={subPlaceholder}
             onChange={onSubItemsChange}
+            baseline={baseline}
+            showChanges={showChanges}
           />
-
         </div>
       ) : null}
     </section>

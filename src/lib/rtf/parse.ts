@@ -4,6 +4,7 @@ import {
   type CanvasSection,
   type LeanCanvas,
   emptyCanvas,
+  lineFromRaw,
   looksLikeBlockHeading,
   matchBlockHeading,
   matchSubHeading,
@@ -265,10 +266,15 @@ export function parseLeanCanvasRtfWithReport(source: string): ParseResult {
   const st: { target: Target | null; phase: Phase } = { target: null, phase: "meta" };
   let titleTaken = false;
 
-  const openSection = (heading: string): CanvasSection => {
+  /**
+   * Open a trailing section. `enterSections` is false for stray text found
+   * above the canvas table: it is kept verbatim in its own section while the
+   * importer stays in the meta phase, so later block headings still map.
+   */
+  const openSection = (heading: string, enterSections = true): CanvasSection => {
     const section: CanvasSection = { heading, lines: [] };
     canvas.sections.push(section);
-    st.phase = "sections";
+    if (enterSections) st.phase = "sections";
     st.target = { kind: "section", section };
     return section;
   };
@@ -319,20 +325,23 @@ export function parseLeanCanvasRtfWithReport(source: string): ParseResult {
     }
 
     const target = st.target;
+    // RTF carries list markers as literal characters, so move any marker out of
+    // the text and into structure. The glyph/label is kept verbatim.
+    const line = lineFromRaw(text);
     if (!target) {
       // Body text with no heading yet: keep it in an untitled section.
-      openSection("").lines.push(text);
+      openSection("", st.phase !== "meta").lines.push(line);
       continue;
     }
 
     if (target.kind === "section") {
-      target.section.lines.push(text);
+      target.section.lines.push(line);
       continue;
     }
 
     const block = canvas.blocks[target.block];
-    if (target.sub) block.sub = [...(block.sub ?? []), text];
-    else block.items.push(text);
+    if (target.sub) block.sub = [...(block.sub ?? []), line];
+    else block.items.push(line);
   }
 
   if (!titleTaken && canvas.meta.subtitle && st.phase === "meta") {
