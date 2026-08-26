@@ -6,7 +6,6 @@ import {
   assignLineIds,
   BLOCK_SPECS,
   emptyCanvas,
-  migrateCanvas,
   type BlockId,
   type CanvasSection,
   type LeanCanvas,
@@ -18,8 +17,7 @@ import { parseDocx } from "@/lib/docx/read";
 import type { NumberingTable } from "@/lib/docx/numbering";
 import type { DocxPackage } from "@/lib/docx/package";
 import { allLines, serializeDocx, summarizeChanges } from "@/lib/docx/write";
-
-const STORAGE_KEY = "lean-canvas-editor:draft";
+import { serializeCleanDocx } from "@/lib/docx/base";
 
 /**
  * The .docx package and numbering table the canvas was imported from. Held
@@ -57,7 +55,7 @@ export default function LeanCanvasEditorPage() {
   const [report, setReport] = useState<ImportReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [restored, setRestored] = useState(false);
+  const [savedCanvas, setSavedCanvas] = useState<LeanCanvas | null>(null);
   const [docxSource, setDocxSource] = useState<DocxSource | null>(null);
   /**
    * The canvas exactly as imported, for either format — the change-tracking
@@ -86,43 +84,29 @@ export default function LeanCanvasEditorPage() {
     [baselineCanvas, canvas],
   );
 
-  // Restore an in-progress canvas after a refresh.
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as { canvas: unknown; fileName: string | null };
-      const migrated = migrateCanvas(parsed?.canvas);
-      if (migrated) {
-        setCanvas(migrated);
-        setFileName(parsed.fileName ?? null);
-        setRestored(true);
-      }
-    } catch {
-      // Ignore malformed drafts.
-    }
-  }, []);
+  // Nothing is persisted between sessions: each visit starts with the upload
+  // screen. `savedCanvas` is the canvas at the last download (or on import), so
+  // `dirty` is true the moment the on-screen canvas diverges from it.
+  const dirty = useMemo(() => {
+    if (!canvas) return false;
+    if (!savedCanvas) return true;
+    return JSON.stringify(canvas) !== JSON.stringify(savedCanvas);
+  }, [canvas, savedCanvas]);
 
   useEffect(() => {
-    if (!canvas) return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ canvas, fileName }));
-    } catch {
-      // Storage may be unavailable (private mode); editing still works.
-    }
-  }, [canvas, fileName]);
-
-  useEffect(() => {
-    if (!canvas) return;
+    if (!dirty) return;
     const handler = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [canvas]);
+  }, [dirty]);
 
   const loadFile = useCallback(async (file: File) => {
+    if (dirty && !window.confirm("You have unsaved changes. Replace the canvas anyway?")) {
+      return;
+    }
     setError(null);
     const bytes = new Uint8Array(await file.arrayBuffer());
     // Every .docx is a zip, which always starts with the "PK" signature.
@@ -142,7 +126,7 @@ export default function LeanCanvasEditorPage() {
         });
         setBaselineCanvas(structuredClone(result.canvas));
         setFileName(file.name);
-        setRestored(false);
+        setSavedCanvas(structuredClone(result.canvas));
       } catch (cause) {
         setError(
           cause instanceof Error
@@ -170,11 +154,11 @@ export default function LeanCanvasEditorPage() {
       setDocxSource(null);
       setBaselineCanvas(structuredClone(imported));
       setFileName(file.name);
-      setRestored(false);
+      setSavedCanvas(structuredClone(imported));
     } catch {
       setError("That RTF file couldn't be read. You can start from a blank canvas instead.");
     }
-  }, []);
+  }, [dirty]);
 
   const updateBlock = (
     id: BlockId,
@@ -220,28 +204,32 @@ export default function LeanCanvasEditorPage() {
     if (!canvas) return;
     // RTF exports stay clean — revisions are a .docx feature.
     saveBlob(serializeLeanCanvasRtf(canvas), "application/rtf", canvasFileName(canvas));
+    setSavedCanvas(structuredClone(canvas));
   };
 
   const downloadDocx = () => {
-    if (!canvas || !docxSource) return;
+    if (!canvas) return;
     try {
-      const data = serializeDocx({
-        pkg: docxSource.pkg,
-        numbering: docxSource.numbering,
-        baseline: docxSource.baseline,
-        canvas,
-        options: {
-          author: author.trim() || "Lean Canvas Editor",
-          date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
-          track: trackChanges,
-        },
-      });
+      const data = docxSource
+        ? serializeDocx({
+            pkg: docxSource.pkg,
+            numbering: docxSource.numbering,
+            baseline: docxSource.baseline,
+            canvas,
+            options: {
+              author: author.trim() || "Lean Canvas Editor",
+              date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+              track: trackChanges,
+            },
+          })
+        : serializeCleanDocx(canvas);
       saveBlob(
         // Copy into a plain ArrayBuffer-backed view for Blob.
         new Uint8Array(data),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         docxFileName(canvas),
       );
+      setSavedCanvas(structuredClone(canvas));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The Word export failed.");
     }
@@ -249,14 +237,13 @@ export default function LeanCanvasEditorPage() {
 
   const reset = () => {
     if (!window.confirm("Clear this canvas and start over? Unsaved edits will be lost.")) return;
-    window.localStorage.removeItem(STORAGE_KEY);
     setCanvas(null);
     setFileName(null);
     setDocxSource(null);
     setBaselineCanvas(null);
+    setSavedCanvas(null);
     setReport(null);
     setError(null);
-    setRestored(false);
   };
 
   if (!canvas) {
@@ -318,12 +305,39 @@ export default function LeanCanvasEditorPage() {
             </button>
             <button
               type="button"
-              onClick={() => setCanvas(emptyCanvas())}
+              onClick={() => {
+                if (
+                  dirty &&
+                  !window.confirm("You have unsaved changes. Start a blank canvas anyway?")
+                ) {
+                  return;
+                }
+                const fresh = emptyCanvas();
+                setCanvas(fresh);
+                setSavedCanvas(fresh);
+              }}
               className="inline-flex items-center gap-2 border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
               <Sparkles className="h-4 w-4" aria-hidden /> Start blank
             </button>
           </div>
+        </div>
+
+        <div className="mt-6 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled
+            className="inline-flex cursor-not-allowed items-center gap-2 bg-primary px-4 py-2 text-sm font-medium text-primary-foreground opacity-40"
+          >
+            <Download className="h-4 w-4" aria-hidden /> Download RTF
+          </button>
+          <button
+            type="button"
+            disabled
+            className="inline-flex cursor-not-allowed items-center gap-2 bg-foreground px-4 py-2 text-sm font-medium text-background opacity-40"
+          >
+            <Download className="h-4 w-4" aria-hidden /> Download DOCX
+          </button>
         </div>
 
         {error ? (
@@ -341,7 +355,6 @@ export default function LeanCanvasEditorPage() {
         <div className="min-w-0">
           <p className="font-mono text-[0.7rem] uppercase tracking-[0.22em] text-primary">
             {fileName ? `Editing ${fileName}` : "New canvas"}
-            {restored ? " · restored draft" : ""}
           </p>
           <AutoTextarea
             ariaLabel="Canvas title"
@@ -361,16 +374,14 @@ export default function LeanCanvasEditorPage() {
           >
             <Download className="h-4 w-4" aria-hidden /> Download RTF
           </button>
-          {docxSource ? (
-            <button
-              type="button"
-              onClick={downloadDocx}
-              className="inline-flex items-center gap-2 bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
-            >
-              <Download className="h-4 w-4" aria-hidden />
-              {trackChanges ? "Download DOCX (tracked)" : "Download DOCX"}
-            </button>
-          ) : null}
+          <button
+            type="button"
+            onClick={downloadDocx}
+            className="inline-flex items-center gap-2 bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
+          >
+            <Download className="h-4 w-4" aria-hidden />
+            {docxSource && trackChanges ? "Download DOCX (tracked)" : "Download DOCX"}
+          </button>
           <button
             type="button"
             onClick={() => inputRef.current?.click()}
@@ -411,13 +422,6 @@ export default function LeanCanvasEditorPage() {
           markup={showMarkup}
           onMarkupChange={setShowMarkup}
         />
-      ) : null}
-
-      {fileName?.toLowerCase().endsWith(".docx") && !docxSource ? (
-        <p className="mt-6 border-l-2 border-primary bg-accent/50 p-3 text-xs text-muted-foreground">
-          This draft was restored after a reload, so the original Word file is no longer in the
-          browser. Upload it again to export a .docx with tracked changes — or download RTF.
-        </p>
       ) : null}
 
       {report ? <ImportSummary report={report} onDismiss={() => setReport(null)} /> : null}
