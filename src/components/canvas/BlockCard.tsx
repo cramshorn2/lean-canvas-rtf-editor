@@ -1,13 +1,15 @@
 import type { CSSProperties, KeyboardEvent } from "react";
 import { useEffect, useRef, useState } from "react";
 
+import { diffText } from "@/lib/diff";
 import { type Line, lineGutter } from "@/lib/rtf/canvas";
+
 import { cn } from "@/lib/utils";
 
 /**
  * Original text of every imported line, keyed by its source paragraph. Used to
- * show what changed on screen; empty when the canvas was not imported from a
- * .docx (there is no baseline to compare against).
+ * show what changed on screen; empty when the canvas was started blank (there
+ * is no baseline to compare against).
  */
 export type Baseline = Map<number, string>;
 
@@ -21,6 +23,8 @@ export function AutoTextarea({
   style,
   textareaRef,
   onKeyDown,
+  onFocus,
+  onBlur,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -31,6 +35,8 @@ export function AutoTextarea({
   style?: CSSProperties | undefined;
   textareaRef?: ((el: HTMLTextAreaElement | null) => void) | undefined;
   onKeyDown?: ((event: KeyboardEvent<HTMLTextAreaElement>) => void) | undefined;
+  onFocus?: (() => void) | undefined;
+  onBlur?: (() => void) | undefined;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
@@ -63,6 +69,8 @@ export function AutoTextarea({
       value={value}
       placeholder={placeholder}
       onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onBlur={onBlur}
       onChange={(event) => onChange(event.target.value)}
       className={cn(
         "w-full resize-none overflow-hidden bg-transparent text-sm leading-relaxed text-foreground outline-none",
@@ -72,6 +80,7 @@ export function AutoTextarea({
     />
   );
 }
+
 
 type LineStatus = "unchanged" | "added" | "modified" | "removed";
 
@@ -113,10 +122,17 @@ export function LineEditor({
   showChanges?: boolean | undefined;
 }) {
   const isList = lines.some((line) => line.list !== "none");
+  /** An imported baseline exists: change indicators (left border) are shown. */
+  const hasBaseline = Boolean(baseline && baseline.size);
+  /** Inline markup (strikethroughs/underlines) is shown only when toggled on. */
+  const tracking = Boolean(showChanges && hasBaseline);
   const refs = useRef(new Map<number, HTMLTextAreaElement>());
+  const [editing, setEditing] = useState<number | null>(null);
   const [focusTarget, setFocusTarget] = useState<{ index: number; cursor: number | "end" } | null>(
     null,
   );
+
+
 
   useEffect(() => {
     if (focusTarget === null) return;
@@ -254,8 +270,9 @@ export function LineEditor({
     }
   };
 
-  if (!isList) {
-    // No list formatting anywhere: one textarea over the whole block reads best.
+  if (!isList && !hasBaseline) {
+    // No list formatting and nothing to mark up: one textarea over the whole
+    // block reads best.
     const asText = lines.map((line) => line.text).join("\n");
     return (
       <div className={className}>
@@ -274,7 +291,6 @@ export function LineEditor({
             );
           }}
         />
-        {showChanges ? <ChangeNotes lines={lines} baseline={baseline} /> : null}
       </div>
     );
   }
@@ -282,9 +298,16 @@ export function LineEditor({
   return (
     <ul className={cn("flex flex-col gap-1", className)}>
       {lines.map((line, index) => {
-        const glyph = lineGutter(lines, index);
-        const status = showChanges ? statusOf(line, baseline) : "unchanged";
+        const glyph = isList ? lineGutter(lines, index) : null;
+        const status = hasBaseline ? statusOf(line, baseline) : "unchanged";
         const before = line.src !== undefined ? baseline?.get(line.src) : undefined;
+        // A changed line is shown as Word-style markup in place until it is
+        // focused, at which point it becomes the plain editable text box.
+        const reviewing =
+          tracking &&
+          editing !== index &&
+          before !== undefined &&
+          (status === "modified" || status === "removed");
         return (
           <li
             key={index}
@@ -305,36 +328,53 @@ export function LineEditor({
               </span>
             ) : null}
             <div className="flex-1">
-              {status === "removed" && before ? (
+              {reviewing ? (
                 <p
-                  className="text-sm leading-relaxed text-change-delete line-through"
-                  title="Deleted — will be exported as a tracked deletion"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${ariaLabel} line ${index + 1} — tracked change, click to edit`}
+                  title={
+                    status === "removed"
+                      ? "Deleted — will be exported as a tracked deletion"
+                      : "Edited — click to change the text again"
+                  }
+                  className="cursor-text text-sm leading-relaxed outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  onClick={() => {
+                    setEditing(index);
+                    setFocusTarget({ index, cursor: "end" });
+                  }}
+                  onFocus={() => {
+                    setEditing(index);
+                    setFocusTarget({ index, cursor: "end" });
+                  }}
                 >
-                  {before}
+                  {status === "removed" ? (
+                    <span className="text-change-delete line-through">{before}</span>
+                  ) : (
+                    <DiffMarkup before={before} after={line.text} />
+                  )}
                 </p>
-              ) : null}
-              <AutoTextarea
-                ariaLabel={`${ariaLabel} line ${index + 1}`}
-                minRows={1}
-                value={line.text}
-                textareaRef={(el) => {
-                  if (el) refs.current.set(index, el);
-                  else refs.current.delete(index);
-                }}
-                onKeyDown={(event) => handleKeyDown(index, event)}
-                onChange={(value) => setText(index, value.replace(/\n/g, " "))}
-                className={cn(
-                  status === "added" &&
-                    "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
-                  status === "modified" &&
-                    "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
-                )}
-              />
-              {status === "modified" && before ? (
-                <p className="text-xs leading-relaxed text-change-delete line-through">
-                  {before}
-                </p>
-              ) : null}
+              ) : (
+                <AutoTextarea
+                  ariaLabel={`${ariaLabel} line ${index + 1}`}
+                  minRows={1}
+                  value={line.text}
+                  placeholder={index === 0 ? placeholder : undefined}
+                  textareaRef={(el) => {
+                    if (el) refs.current.set(index, el);
+                    else refs.current.delete(index);
+                  }}
+                  onKeyDown={(event) => handleKeyDown(index, event)}
+                  onFocus={() => setEditing(index)}
+                  onBlur={() => setEditing((current) => (current === index ? null : current))}
+                  onChange={(value) => setText(index, value.replace(/\n/g, " "))}
+                  className={cn(
+                    tracking &&
+                      status === "added" &&
+                      "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
+                  )}
+                />
+              )}
             </div>
           </li>
         );
@@ -343,28 +383,34 @@ export function LineEditor({
   );
 }
 
-/** Change markup for plain (non-list) blocks, shown beneath the textarea. */
-function ChangeNotes({ lines, baseline }: { lines: Line[]; baseline: Baseline | undefined }) {
-  const changed = lines.filter((line) => statusOf(line, baseline) !== "unchanged");
-  if (!changed.length) return null;
+/**
+ * Character-level markup of one line: unchanged stretches plain, removed
+ * characters struck through and added characters underlined — the same
+ * granularity the Word export writes as revisions.
+ */
+export function DiffMarkup({ before, after }: { before: string; after: string }) {
+  const segments = diffText(before, after);
   return (
-    <ul className="mt-1 space-y-0.5">
-      {changed.map((line, index) => {
-        const status = statusOf(line, baseline);
-        const before = line.src !== undefined ? baseline?.get(line.src) : undefined;
-        return (
-          <li key={index} className="text-xs leading-relaxed">
-            {status === "added" ? (
-              <span className="text-change-insert">Added: {line.text}</span>
-            ) : (
-              <span className="text-change-delete line-through">{before}</span>
-            )}
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      {segments.map((segment, index) => (
+        <span
+          key={index}
+          className={cn(
+            segment.kind === "delete" && "text-change-delete line-through",
+            segment.kind === "insert" &&
+              "text-change-insert underline decoration-change-insert decoration-1 underline-offset-2",
+          )}
+        >
+          {segment.text}
+        </span>
+      ))}
+    </>
   );
 }
+
+
+
+
 
 export function BlockCard({
   heading,

@@ -1,4 +1,6 @@
+import { diffText } from "../diff";
 import { BLOCK_IDS, headingLines, type LeanCanvas, type Line, lineGutter } from "../rtf/canvas";
+
 import { type NumberingTable, numIdForKind } from "./numbering";
 import { type DocxPackage, clonePackage, readPart, writePackage, writePart } from "./package";
 import { escapeXml } from "./xml";
@@ -162,26 +164,28 @@ function trackedRuns(
   options: TrackedChangeOptions,
   rPr = "",
 ): string {
-  let head = 0;
-  const maxHead = Math.min(before.length, after.length);
-  while (head < maxHead && before[head] === after[head]) head += 1;
-  let tail = 0;
-  while (
-    tail < maxHead - head &&
-    before[before.length - 1 - tail] === after[after.length - 1 - tail]
-  ) {
-    tail += 1;
-  }
   const boldLead = line.boldLead ?? 0;
-  const removed = before.slice(head, before.length - tail);
-  const added = after.slice(head, after.length - tail);
-  return (
-    runsFor(after.slice(0, head), 0, boldLead, false, rPr) +
-    delWrap(runsFor(removed, head, boldLead, true, rPr), options) +
-    insWrap(runsFor(added, head, boldLead, false, rPr), options) +
-    runsFor(after.slice(after.length - tail), after.length - tail, boldLead, false, rPr)
-  );
+  let beforeOffset = 0;
+  let afterOffset = 0;
+  let out = "";
+  for (const segment of diffText(before, after)) {
+    if (segment.kind === "equal") {
+      out += runsFor(segment.text, afterOffset, boldLead, false, rPr);
+      afterOffset += segment.text.length;
+      beforeOffset += segment.text.length;
+      continue;
+    }
+    if (segment.kind === "delete") {
+      out += delWrap(runsFor(segment.text, beforeOffset, boldLead, true, rPr), options);
+      beforeOffset += segment.text.length;
+      continue;
+    }
+    out += insWrap(runsFor(segment.text, afterOffset, boldLead, false, rPr), options);
+    afterOffset += segment.text.length;
+  }
+  return out;
 }
+
 
 function numPr(numbering: NumberingTable, line: Line): string {
   const numId = numIdForKind(numbering, line.list);

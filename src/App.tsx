@@ -1,8 +1,9 @@
-import { Download, FileUp, History, Plus, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
+import { Download, Eye, EyeOff, FileUp, History, Plus, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AutoTextarea, type Baseline, BlockCard, LineEditor } from "@/components/canvas/BlockCard";
 import {
+  assignLineIds,
   BLOCK_SPECS,
   emptyCanvas,
   migrateCanvas,
@@ -58,23 +59,31 @@ export default function LeanCanvasEditorPage() {
   const [dragging, setDragging] = useState(false);
   const [restored, setRestored] = useState(false);
   const [docxSource, setDocxSource] = useState<DocxSource | null>(null);
+  /**
+   * The canvas exactly as imported, for either format — the change-tracking
+   * baseline shown on screen. RTF imports track changes too, even though the
+   * RTF export itself stays clean.
+   */
+  const [baselineCanvas, setBaselineCanvas] = useState<LeanCanvas | null>(null);
   const [trackChanges, setTrackChanges] = useState(true);
+  const [showMarkup, setShowMarkup] = useState(true);
   const [author, setAuthor] = useState("Lean Canvas Editor");
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Original text of every imported line, used to mark up edits on screen.
   const baseline = useMemo<Baseline>(() => {
     const map: Baseline = new Map();
-    if (!docxSource) return map;
-    for (const line of allLines(docxSource.baseline)) {
+    if (!baselineCanvas) return map;
+    for (const line of allLines(baselineCanvas)) {
       if (line.src !== undefined) map.set(line.src, line.text);
     }
     return map;
-  }, [docxSource]);
+  }, [baselineCanvas]);
 
   const changes = useMemo(
-    () => (docxSource && canvas ? summarizeChanges(docxSource.baseline, canvas) : null),
-    [docxSource, canvas],
+    () =>
+      baselineCanvas && canvas ? summarizeChanges(baselineCanvas, canvas) : null,
+    [baselineCanvas, canvas],
   );
 
   // Restore an in-progress canvas after a refresh.
@@ -131,6 +140,7 @@ export default function LeanCanvasEditorPage() {
           existingRevisions: result.existingRevisions,
           comments: result.comments,
         });
+        setBaselineCanvas(structuredClone(result.canvas));
         setFileName(file.name);
         setRestored(false);
       } catch (cause) {
@@ -152,9 +162,13 @@ export default function LeanCanvasEditorPage() {
     }
     try {
       const result = parseLeanCanvasRtfWithReport(text);
-      setCanvas(result.canvas);
+      // RTF paragraphs carry no ids, so stamp them here: that is what makes
+      // on-screen change tracking work for RTF imports too.
+      const imported = assignLineIds(result.canvas);
+      setCanvas(imported);
       setReport(result.report);
       setDocxSource(null);
+      setBaselineCanvas(structuredClone(imported));
       setFileName(file.name);
       setRestored(false);
     } catch {
@@ -239,6 +253,7 @@ export default function LeanCanvasEditorPage() {
     setCanvas(null);
     setFileName(null);
     setDocxSource(null);
+    setBaselineCanvas(null);
     setReport(null);
     setError(null);
     setRestored(false);
@@ -383,15 +398,18 @@ export default function LeanCanvasEditorPage() {
         </div>
       </header>
 
-      {docxSource ? (
+      {baselineCanvas ? (
         <ChangeBar
           changes={changes}
+          format={docxSource ? "docx" : "rtf"}
           trackChanges={trackChanges}
           onTrackChangesChange={setTrackChanges}
           author={author}
           onAuthorChange={setAuthor}
-          existingRevisions={docxSource.existingRevisions}
-          comments={docxSource.comments}
+          existingRevisions={docxSource?.existingRevisions ?? []}
+          comments={docxSource?.comments ?? []}
+          markup={showMarkup}
+          onMarkupChange={setShowMarkup}
         />
       ) : null}
 
@@ -445,22 +463,22 @@ export default function LeanCanvasEditorPage() {
       </p>
 
       <div className="mt-3 grid gap-3 lg:grid-cols-10">
-        <Block id="problem" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2 lg:row-span-2" />
-        <Block id="solution" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
-        <Block id="uvp" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2 lg:row-span-2" />
-        <Block id="unfairAdvantage" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
+        <Block id="problem" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2 lg:row-span-2" />
+        <Block id="solution" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2" />
+        <Block id="uvp" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2 lg:row-span-2" />
+        <Block id="unfairAdvantage" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2" />
         <Block
           id="customerSegments"
           canvas={canvas}
           onChange={updateBlock}
           baseline={baseline}
-          showChanges={!!docxSource}
+          showChanges={showMarkup}
           className="lg:col-span-2 lg:row-span-2"
         />
-        <Block id="keyMetrics" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
-        <Block id="channels" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-2" />
-        <Block id="costStructure" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-5" />
-        <Block id="revenueStreams" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={!!docxSource} className="lg:col-span-5" />
+        <Block id="keyMetrics" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2" />
+        <Block id="channels" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-2" />
+        <Block id="costStructure" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-5" />
+        <Block id="revenueStreams" canvas={canvas} onChange={updateBlock} baseline={baseline} showChanges={showMarkup} className="lg:col-span-5" />
       </div>
 
       <section className="mt-8">
@@ -516,7 +534,7 @@ export default function LeanCanvasEditorPage() {
                   placeholder="One line per paragraph…"
                   onChange={(lines) => updateSection(index, { lines })}
                   baseline={baseline}
-                  showChanges={!!docxSource}
+                  showChanges={showMarkup}
                 />
               </article>
             ))}
@@ -532,27 +550,36 @@ export default function LeanCanvasEditorPage() {
 }
 
 /**
- * Change-tracking controls, shown only for a .docx source: a live count of the
- * edits made since import, the author name recorded on each revision, and a
- * switch for exporting tracked or already-applied changes. Revisions and
- * comments that were already in the uploaded file are listed as context.
+ * Change-tracking controls, shown for any imported source with a baseline: a
+ * live count of the edits made since import, plus a toggle that switches the
+ * inline markup (strikethroughs and underlines) in the canvas on and off; the
+ * coloured change indicators in the left border stay on either way. For a
+ * .docx source it also offers the author name recorded on each revision and a
+ * switch for exporting tracked or already-applied changes; revisions and
+ * comments already in the file are listed as context.
  */
 function ChangeBar({
   changes,
+  format,
   trackChanges,
   onTrackChangesChange,
   author,
   onAuthorChange,
   existingRevisions,
   comments,
+  markup,
+  onMarkupChange,
 }: {
   changes: { added: number; removed: number; modified: number } | null;
+  format: "rtf" | "docx";
   trackChanges: boolean;
   onTrackChangesChange: (value: boolean) => void;
   author: string;
   onAuthorChange: (value: string) => void;
   existingRevisions: { author: string; kind: "insert" | "delete"; text: string }[];
   comments: { id: string; author: string; text: string }[];
+  markup: boolean;
+  onMarkupChange: (value: boolean) => void;
 }) {
   const total = changes ? changes.added + changes.removed + changes.modified : 0;
   return (
@@ -562,7 +589,9 @@ function ChangeBar({
           <History className="h-4 w-4 text-primary" aria-hidden />
           <div>
             <h2 className="text-sm font-semibold tracking-tight text-foreground">
-              Tracking changes against the uploaded Word file
+              {format === "docx"
+                ? "Tracking changes against the uploaded Word file"
+                : "Tracking changes against the uploaded RTF file"}
             </h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {total === 0
@@ -578,23 +607,44 @@ function ChangeBar({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-4">
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            Author
-            <input
-              value={author}
-              onChange={(event) => onAuthorChange(event.target.value)}
-              className="w-40 border-b border-border bg-transparent pb-1 text-sm text-foreground outline-none focus:border-primary"
-            />
-          </label>
-          <label className="flex items-center gap-2 text-xs text-foreground">
-            <input
-              type="checkbox"
-              checked={trackChanges}
-              onChange={(event) => onTrackChangesChange(event.target.checked)}
-              className="h-4 w-4 accent-primary"
-            />
-            Export as Word tracked changes
-          </label>
+          <button
+            type="button"
+            onClick={() => onMarkupChange(!markup)}
+            aria-pressed={markup}
+            className="inline-flex items-center gap-2 border border-input bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            {markup ? (
+              <EyeOff className="h-4 w-4" aria-hidden />
+            ) : (
+              <Eye className="h-4 w-4" aria-hidden />
+            )}
+            {markup ? "Markup on" : "Markup off"}
+          </button>
+          {format === "docx" ? (
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              Author
+              <input
+                value={author}
+                onChange={(event) => onAuthorChange(event.target.value)}
+                className="w-40 border-b border-border bg-transparent pb-1 text-sm text-foreground outline-none focus:border-primary"
+              />
+            </label>
+          ) : null}
+          {format === "docx" ? (
+            <label className="flex items-center gap-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={trackChanges}
+                onChange={(event) => onTrackChangesChange(event.target.checked)}
+                className="h-4 w-4 accent-primary"
+              />
+              Export as Word tracked changes
+            </label>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              RTF export stays clean — on-screen markup is for editing only.
+            </p>
+          )}
         </div>
       </div>
 
@@ -603,13 +653,13 @@ function ChangeBar({
           Insertions
         </span>
         <span className="text-change-delete line-through">Deletions</span>
-        {existingRevisions.length ? (
+        {format === "docx" && existingRevisions.length ? (
           <span>
             {existingRevisions.length} revision{existingRevisions.length === 1 ? "" : "s"} already in
             the file (by {[...new Set(existingRevisions.map((r) => r.author))].join(", ")}) are kept
           </span>
         ) : null}
-        {comments.length ? (
+        {format === "docx" && comments.length ? (
           <span>
             {comments.length} comment{comments.length === 1 ? "" : "s"} kept:{" "}
             {comments.map((comment) => `${comment.author}: ${comment.text}`).join(" | ")}

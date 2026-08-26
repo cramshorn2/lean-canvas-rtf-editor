@@ -383,3 +383,29 @@ export function headingLines(canvas: LeanCanvas): Line[] {
   for (const section of canvas.sections) add(section.heading, section.headingSrc);
   return out;
 }
+
+/**
+ * Give every line and heading a source id where the parser did not record one.
+ * RTF has no paragraph indices, so this is what lets an RTF import be diffed on
+ * screen exactly like a .docx import. Ids already present (from .docx) are kept.
+ */
+export function assignLineIds(canvas: LeanCanvas): LeanCanvas {
+  let next = 1;
+  const id = (): number => next++;
+  if (canvas.meta.titleSrc === undefined) canvas.meta.titleSrc = id();
+  if (canvas.meta.subtitleSrc === undefined) canvas.meta.subtitleSrc = id();
+  for (const blockId of BLOCK_IDS) {
+    const block = canvas.blocks[blockId];
+    if (block.headingSrc === undefined) block.headingSrc = id();
+    if (block.subHeading !== undefined && block.subHeadingSrc === undefined) {
+      block.subHeadingSrc = id();
+    }
+    for (const line of block.items) if (line.src === undefined) line.src = id();
+    for (const line of block.sub ?? []) if (line.src === undefined) line.src = id();
+  }
+  for (const section of canvas.sections) {
+    if (section.headingSrc === undefined) section.headingSrc = id();
+    for (const line of section.lines) if (line.src === undefined) line.src = id();
+  }
+  return canvas;
+}
